@@ -1,0 +1,314 @@
+# ============================================================================
+# Workflow: Notify Karate Test Framework on API Changes
+# ============================================================================
+# Purpose: When a PR is created in this API repo, this workflow:
+#   1. Captures what changed (file list, diffs, commits)
+#   2. Sends a webhook to the Karate test repo
+#   3. Comments on the PR that tests have been triggered
+#
+# Trigger: When PR is opened/updated targeting develop or main branches
+# Only runs if: Java source files or API specs changed
+# ============================================================================
+
+name: Notify Karate Test Framework
+
+on:
+  pull_request:
+    # These are the PR events we care about
+    types: 
+      - opened        # PR first created
+      - synchronize   # New commits pushed to PR
+      - reopened      # PR was closed and reopened
+      - ready_for_review  # PR moved from draft to ready
+    
+    # Only trigger for PRs targeting these branches
+    branches:
+      - develop
+      - main
+    
+    # Only trigger if these paths changed (saves resources)
+    paths:
+      - 'src/main/java/**/controller/**'    # Controllers define API endpoints
+      - 'src/main/java/**/service/**'       # Services contain business logic
+      - 'src/main/java/**/dto/**'           # DTOs define request/response structure
+      - 'src/main/resources/openapi.yaml'   # API specification
+      - 'src/main/resources/application*.yml' # Configuration changes
+
+jobs:
+  notify-karate-tests:
+    # This job runs on GitHub's Ubuntu virtual machine
+    runs-on: ubuntu-latest
+    
+    steps:
+      # ========================================================================
+      # STEP 1: Checkout the PR branch code
+      # ========================================================================
+      # We need to checkout the PR's code to analyze what changed
+      - name: Checkout PR Branch
+        uses: actions/checkout@v3
+        with:
+          # Checkout the PR's HEAD (the feature branch)
+          ref: ${{ github.event.pull_request.head.ref }}
+          # Fetch full history so we can compare with base branch
+          fetch-depth: 0
+      
+      # ========================================================================
+      # STEP 2: Fetch the base branch for comparison
+      # ========================================================================
+      # We need the base branch (usually develop) to generate diffs
+      - name: Fetch Base Branch
+        run: |
+          # Fetch the target branch (e.g., develop) that this PR will merge into
+          git fetch origin ${{ github.event.pull_request.base.ref }}
+          
+          echo "✅ Fetched base branch: ${{ github.event.pull_request.base.ref }}"
+      
+      # ========================================================================
+      # STEP 3: Generate comprehensive diff information
+      # ========================================================================
+      # This step captures all the changes in the PR
+      - name: Generate Detailed Diff
+        id: diff
+        run: |
+          # Get the commit SHAs for comparison
+          BASE_SHA="${{ github.event.pull_request.base.sha }}"
+          HEAD_SHA="${{ github.event.pull_request.head.sha }}"
+          
+          echo "📊 Generating diff between:"
+          echo "   Base: $BASE_SHA (develop)"
+          echo "   Head: $HEAD_SHA (your PR branch)"
+          echo ""
+          
+          # ----------------------------------------------------------------------
+          # 3.1: Get list of changed files
+          # ----------------------------------------------------------------------
+          echo "Getting changed files..."
+          CHANGED_FILES=$(git diff --name-only $BASE_SHA $HEAD_SHA)
+          
+          # Store in GitHub Actions output (multi-line)
+          echo "changed_files<<EOF" >> $GITHUB_OUTPUT
+          echo "$CHANGED_FILES" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+          
+          echo "Changed files:"
+          echo "$CHANGED_FILES"
+          echo ""
+          
+          # ----------------------------------------------------------------------
+          # 3.2: Get file statistics (how many lines added/removed)
+          # ----------------------------------------------------------------------
+          echo "Getting file statistics..."
+          FILE_STATS=$(git diff --stat $BASE_SHA $HEAD_SHA)
+          
+          echo "file_stats<<EOF" >> $GITHUB_OUTPUT
+          echo "$FILE_STATS" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+          
+          # ----------------------------------------------------------------------
+          # 3.3: Generate full diff (limited to 60KB to avoid payload size issues)
+          # ----------------------------------------------------------------------
+          echo "Generating full diff..."
+          FULL_DIFF=$(git diff $BASE_SHA $HEAD_SHA -- \
+            '*.java' \
+            '*.yml' \
+            '*.yaml' \
+            '*.xml' \
+            '*.properties' | head -c 60000)
+          
+          echo "full_diff<<EOF" >> $GITHUB_OUTPUT
+          echo "$FULL_DIFF" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+          
+          # ----------------------------------------------------------------------
+          # 3.4: Generate focused diff (only controllers, services, DTOs)
+          # ----------------------------------------------------------------------
+          echo "Generating critical files diff..."
+          CRITICAL_DIFF=$(git diff $BASE_SHA $HEAD_SHA -- \
+            '**/controller/**' \
+            '**/service/**' \
+            '**/dto/**' | head -c 40000)
+          
+          echo "critical_diff<<EOF" >> $GITHUB_OUTPUT
+          echo "$CRITICAL_DIFF" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+          
+          # ----------------------------------------------------------------------
+          # 3.5: Get commit messages in this PR
+          # ----------------------------------------------------------------------
+          echo "Getting commit messages..."
+          COMMITS=$(git log --oneline $BASE_SHA..$HEAD_SHA)
+          
+          echo "commits<<EOF" >> $GITHUB_OUTPUT
+          echo "$COMMITS" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+          
+          echo "Commits in PR:"
+          echo "$COMMITS"
+          echo ""
+          
+          # ----------------------------------------------------------------------
+          # 3.6: Determine if this is a critical change
+          # ----------------------------------------------------------------------
+          # Critical = changes to cancellation or modification features
+          echo "Checking for critical changes..."
+          CRITICAL_FILES=$(echo "$CHANGED_FILES" | grep -iE "cancellation|modification" || echo "")
+          
+          if [ -n "$CRITICAL_FILES" ]; then
+            echo "is_critical=true" >> $GITHUB_OUTPUT
+            echo "🚨 CRITICAL CHANGE DETECTED"
+            echo "Critical files:"
+            echo "$CRITICAL_FILES"
+          else
+            echo "is_critical=false" >> $GITHUB_OUTPUT
+            echo "ℹ️  Non-critical changes"
+          fi
+      
+      # ========================================================================
+      # STEP 4: Create diff artifacts for detailed analysis
+      # ========================================================================
+      # Store diffs as files for easy access
+      - name: Create Diff Artifact Files
+        run: |
+          # Create directory for diff files
+          mkdir -p diff-artifacts
+          
+          # Save the full diff as a patch file
+          git diff ${{ github.event.pull_request.base.sha }} \
+                   ${{ github.event.pull_request.head.sha }} \
+                   > diff-artifacts/full-diff.patch
+          
+          # Save critical files diff separately
+          git diff ${{ github.event.pull_request.base.sha }} \
+                   ${{ github.event.pull_request.head.sha }} \
+                   -- '**/controller/**' '**/service/**' '**/dto/**' \
+                   > diff-artifacts/critical-diff.patch
+          
+          # Save list of changed files with status (Added/Modified/Deleted)
+          git diff --name-status ${{ github.event.pull_request.base.sha }} \
+                                 ${{ github.event.pull_request.head.sha }} \
+                   > diff-artifacts/changed-files.txt
+          
+          # ----------------------------------------------------------------------
+          # Create individual diff files for each changed Java file
+          # ----------------------------------------------------------------------
+          mkdir -p diff-artifacts/by-file
+          
+          echo "Creating individual file diffs..."
+          
+          # Loop through each changed Java file
+          for file in $(git diff --name-only ${{ github.event.pull_request.base.sha }} \
+                                              ${{ github.event.pull_request.head.sha }} | \
+                       grep -E "(Controller|Service|Request|Response|DTO)\.java$"); do
+            
+            # Create safe filename (replace / with _)
+            SAFE_NAME=$(echo "$file" | tr '/' '_')
+            
+            # Generate diff for this specific file
+            git diff ${{ github.event.pull_request.base.sha }} \
+                     ${{ github.event.pull_request.head.sha }} \
+                     -- "$file" > "diff-artifacts/by-file/${SAFE_NAME}.diff"
+            
+            echo "  ✓ Created diff for: $file"
+          done
+          
+          echo "✅ Diff artifacts created"
+      
+      # ========================================================================
+      # STEP 5: Upload diff artifacts
+      # ========================================================================
+      # Make diffs available for download from GitHub Actions
+      - name: Upload Diff Artifacts
+        uses: actions/upload-artifact@v3
+        with:
+          name: api-pr-${{ github.event.pull_request.number }}-diff
+          path: diff-artifacts/
+          # Keep artifacts for 30 days
+          retention-days: 30
+      
+      # ========================================================================
+      # STEP 6: Send webhook to Karate test repository
+      # ========================================================================
+      # This triggers the test framework to run tests against this PR
+      - name: Trigger Karate Test Framework
+        uses: peter-evans/repository-dispatch@v2
+        with:
+          # Token with permission to trigger workflows in Karate repo
+          # This should be a Personal Access Token stored as a secret
+          token: ${{ secrets.KARATE_REPO_DISPATCH_TOKEN }}
+          
+          # The repository to notify (your Karate test repo)
+          # Format: owner/repo-name
+          repository: your-org/karate-test-framework
+          
+          # Event type that the Karate repo will listen for
+          event-type: api-pr-created
+          
+          # Payload with all the information about this PR
+          # The Karate repo will receive this data
+          client-payload: |
+            {
+              "pr_number": "${{ github.event.pull_request.number }}",
+              "pr_url": "${{ github.event.pull_request.html_url }}",
+              "pr_title": "${{ github.event.pull_request.title }}",
+              "pr_branch": "${{ github.event.pull_request.head.ref }}",
+              "pr_sha": "${{ github.event.pull_request.head.sha }}",
+              "base_branch": "${{ github.event.pull_request.base.ref }}",
+              "base_sha": "${{ github.event.pull_request.base.sha }}",
+              "author": "${{ github.event.pull_request.user.login }}",
+              "changed_files": "${{ steps.diff.outputs.changed_files }}",
+              "file_stats": "${{ steps.diff.outputs.file_stats }}",
+              "commits": "${{ steps.diff.outputs.commits }}",
+              "critical_diff": "${{ steps.diff.outputs.critical_diff }}",
+              "is_critical": "${{ steps.diff.outputs.is_critical }}",
+              "repository": "${{ github.repository }}",
+              "artifacts_url": "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            }
+      
+      # ========================================================================
+      # STEP 7: Comment on the PR
+      # ========================================================================
+      # Let the developer know that tests have been triggered
+      - name: Comment on PR
+        uses: actions/github-script@v6
+        with:
+          script: |
+            // Check if this is a critical change
+            const isCritical = '${{ steps.diff.outputs.is_critical }}' === 'true';
+            
+            // Get the PR branch and commit info
+            const prBranch = '${{ github.event.pull_request.head.ref }}';
+            const prSha = '${{ github.event.pull_request.head.sha }}';
+            
+            // Create comment on the PR
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.payload.pull_request.number,
+              body: `## 🤖 Test Framework Triggered
+              
+              ${isCritical ? '🚨 **CRITICAL CHANGE DETECTED** - Cancellation/Modification code changed' : 'ℹ️ Test framework has been notified of this change.'}
+              
+              **Testing Details:**
+              - **Branch:** \`${prBranch}\`
+              - **Commit:** \`${prSha.substring(0, 7)}\`
+              - **Test Repo:** [Karate Test Framework](https://github.com/your-org/karate-test-framework)
+              
+              **What happens next:**
+              1. ✅ Karate repo will checkout YOUR PR branch
+              2. ✅ Tests will run against YOUR changes (not develop)
+              3. ✅ Results will be posted back here
+              4. ✅ An issue will be created in the test repo for analysis
+              
+              **Monitor Progress:**
+              - [View Test Execution →](https://github.com/your-org/karate-test-framework/actions)
+              - [View Diff Artifacts →](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})
+              
+              ${isCritical ? '\n⚠️ **Please wait for test results before merging.**' : ''}
+              
+              ---
+              
+              *This is informational only - it does not block your PR.*
+              *Tests run against your PR branch to catch issues before merge.*`
+            });
+            
+            console.log('✅ Comment posted to PR');
